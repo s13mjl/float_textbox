@@ -38,8 +38,8 @@ const SS_SINGLELINE: u32 = 0x0000_0020;
 const C_BG: u32 = 0x001E1E1E;
 const C_BAR: u32 = 0x002B2B2B;
 const C_BAR_DARK: u32 = 0x00252525;
-const C_TEXT: u32 = 0x00E0E0E0;
-const C_TEXT_MUTED: u32 = 0x00888888;
+const C_TEXT: u32 = 0x00ECECEC;
+const C_TEXT_MUTED: u32 = 0x009C9C9C;
 const C_ACCENT: u32 = 0x00ECAE00; // #00aeec -> COLORREF (B,G,R)
 const C_BTN_HOVER: u32 = 0x003D3D3D;
 const C_BTN_CLOSE: u32 = 0x006B6BFF; // #ff6b6b -> COLORREF
@@ -158,6 +158,9 @@ struct AppState {
     // owner-draw 按钮也会取得焦点，若照样画 DrawFocusRect，最小化后
     // 恢复时按钮上会残留一个白色焦点方框。
     focus_via_keyboard: bool,
+    // 自绘不透明度滑杆的悬停/拖动状态，用于绘制高亮反馈。
+    slider_hovered: bool,
+    slider_dragging: bool,
     // 清空前的正文和选区。保留原始 UTF-16 码元，避免 from_utf16_lossy
     // 把孤立代理项替换掉后撤销清空时无法逐字还原；撤销时一并恢复光标和
     // 选区，避免长文本清空后只能回到末尾重新定位。
@@ -1573,13 +1576,25 @@ fn create_font_quality(height: i32, bold: bool, face: PCWSTR, quality: FONT_QUAL
 }
 
 fn create_font(height: i32, bold: bool, face: PCWSTR) -> HFONT {
-    create_font_quality(height, bold, face, CLEARTYPE_QUALITY)
+    // 统一使用自然宽度 ClearType（CLEARTYPE_NATURAL_QUALITY = 6）：
+    // 保留 ClearType 的清晰锐利（不像灰度抗锯齿那样发糊、显粗），又采用自然字形
+    // 宽度、减少默认 ClearType 在小字号下对汉字笔画的挤压变形，纯 GDI 无额外内存开销。
+    create_font_quality(
+        height,
+        bold,
+        face,
+        FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
+    )
 }
 
-// 符号字形（✕ / — / 顶）使用灰度抗锯齿：ClearType 在深色背景上会在斜线边缘
-// 产生橙/蓝彩边，看起来发虚发毛；灰度抗锯齿边缘平滑且无彩边。
+// 符号字形（✕ / — / 顶）使用同一套自然宽度 ClearType 渲染。
 fn create_symbol_font(height: i32, bold: bool, face: PCWSTR) -> HFONT {
-    create_font_quality(height, bold, face, ANTIALIASED_QUALITY)
+    create_font_quality(
+        height,
+        bold,
+        face,
+        FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
+    )
 }
 
 // ---- 图标生成：圆角蓝色方块 + 白色 "T" ----
@@ -2183,10 +2198,10 @@ fn apply_edit_margins(state: &AppState) {
 // 可变借用，再执行 WM_SETFONT 和重绘，避免消息回调重入时产生别名。
 fn rebuild_fonts(state: &mut AppState) -> ([(HWND, HFONT); 2], [HFONT; 4]) {
     let dpi = state.dpi as i32;
-    let text_font = create_font(-13 * dpi / 96, false, w!("Microsoft YaHei UI"));
-    let title_font_local = create_font(-12 * dpi / 96, true, w!("Microsoft YaHei UI"));
-    let small_font = create_font(-10 * dpi / 96, false, w!("Microsoft YaHei UI"));
-    let symbol_font = create_symbol_font(-11 * dpi / 96, true, w!("Microsoft YaHei UI"));
+    let text_font = create_font(-14 * dpi / 96, false, w!("Microsoft YaHei UI"));
+    let title_font_local = create_font(-14 * dpi / 96, true, w!("Microsoft YaHei UI"));
+    let small_font = create_font(-12 * dpi / 96, false, w!("Microsoft YaHei UI"));
+    let symbol_font = create_symbol_font(-13 * dpi / 96, true, w!("Microsoft YaHei UI"));
 
     // 单个字体创建失败时保留旧句柄；不能先删除旧字体，否则控件仍引用已释放对象。
     let mut old_fonts = [HFONT::default(); 4];
@@ -3673,6 +3688,177 @@ unsafe fn set_hovered_button(button: HWND, hovered: bool) {
 }
 
 // ---- 透明度滑块子类化：Tab 离开滑块，Shift+滚轮仍可调节 ----
+// 自绘不透明度滑杆：替换系统 TRACKBAR 默认的浅色粗控件外观，匹配深色标题栏。
+// 仍复用系统 TRACKBAR 的交互逻辑（拖动/点击/键盘/无障碍/TBM_* 消息），只接管绘制。
+// 视觉风格（Windows 11 Fluent 风格，配色贴合本应用）：
+//   - 轨道：细圆角胶囊，未填充部分深灰，已填充部分主题琥珀色；
+//   - 滑块：浅色外圈 + 主题色内点的圆形滑块，悬停/拖动时略微放大提亮；
+//   - 键盘聚焦：外圈一圈主题色细描边。
+// 整条滑杆 4 倍超采样后 HALFTONE 缩回 1x，圆角与圆形均带抗锯齿。
+unsafe fn paint_opacity_slider(hwnd: HWND, hdc: HDC) {
+    let parent = GetParent(hwnd).unwrap_or_default();
+    let p = state_of(parent);
+    if p.is_null() {
+        return;
+    }
+    let state = &*p;
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect).is_err() {
+        return;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+
+    // 当前取值：范围 30..=100（与创建时的 TBM_SETRANGE 一致）。
+    let pos = send(hwnd, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+    let frac = ((pos - 30).clamp(0, 70) as f32) / 70.0;
+
+    let hovered = state.slider_hovered || state.slider_dragging;
+    let dragging = state.slider_dragging;
+    let focused = GetFocus() == hwnd && state.focus_via_keyboard;
+    let s = |v: i32| v * state.dpi as i32 / 96;
+
+    const SS: i32 = 4;
+    let ss_w = w * SS;
+    let ss_h = h * SS;
+    let ss_dc = CreateCompatibleDC(hdc);
+    let ss_bmp = CreateCompatibleBitmap(hdc, ss_w, ss_h);
+    if ss_dc.is_invalid() || ss_bmp.is_invalid() {
+        if !ss_bmp.is_invalid() {
+            let _ = DeleteObject(ss_bmp);
+        }
+        if !ss_dc.is_invalid() {
+            let _ = DeleteDC(ss_dc);
+        }
+        return;
+    }
+    let old_bmp = SelectObject(ss_dc, ss_bmp);
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: ss_w,
+        bottom: ss_h,
+    };
+    // 背景与标题栏一致，超采样缩小时边缘与标题栏无缝融合。
+    FillRect(ss_dc, &full, state.bar_brush);
+
+    let cy = h / 2;
+    // 轨道左右两端各留出滑块半径，滑块在极值位置时仍完整落在控件内。
+    let pad = s(7);
+    let track_l = pad;
+    let track_r = (w - pad).max(track_l + 1);
+    let track_h = s(4).max(2);
+    let track_t = cy - track_h / 2;
+    let track_b = track_t + track_h;
+
+    let thumb_cx = track_l + ((track_r - track_l) as f32 * frac).round() as i32;
+    let thumb_cy = cy;
+    let thumb_r = if dragging {
+        s(6)
+    } else if hovered {
+        s(5)
+    } else {
+        s(5)
+    };
+
+    // 颜色：轨道未填充部分比标题栏略亮；已填充部分用主题琥珀色；
+    // 滑块为浅色外圈 + 主题色内点。
+    let track_bg_brush = CreateSolidBrush(COLORREF(if hovered { 0x00565656 } else { 0x00474747 }));
+    let accent_brush = CreateSolidBrush(COLORREF(C_ACCENT));
+    let thumb_outer_brush =
+        CreateSolidBrush(COLORREF(if hovered { 0x00FFFFFF } else { 0x00F0F0F0 }));
+    let thumb_inner_brush =
+        CreateSolidBrush(COLORREF(if dragging { 0x00FFC83D } else { C_ACCENT }));
+
+    let old_pen = SelectObject(ss_dc, GetStockObject(NULL_PEN));
+
+    // 轨道：整条圆角胶囊。
+    let old_brush = SelectObject(ss_dc, track_bg_brush);
+    let _ = RoundRect(
+        ss_dc,
+        track_l * SS,
+        track_t * SS,
+        track_r * SS,
+        track_b * SS,
+        track_h * SS,
+        track_h * SS,
+    );
+    // 已填充部分：从轨道左端到滑块中心，圆角胶囊。
+    if thumb_cx > track_l {
+        let fill_r = thumb_cx.max(track_l + track_h / 2);
+        SelectObject(ss_dc, accent_brush);
+        let _ = RoundRect(
+            ss_dc,
+            track_l * SS,
+            track_t * SS,
+            fill_r * SS,
+            track_b * SS,
+            track_h * SS,
+            track_h * SS,
+        );
+    }
+
+    // 滑块：外圈浅色圆 + 内圈主题色圆点。
+    SelectObject(ss_dc, thumb_outer_brush);
+    let _ = Ellipse(
+        ss_dc,
+        (thumb_cx - thumb_r) * SS,
+        (thumb_cy - thumb_r) * SS,
+        (thumb_cx + thumb_r) * SS,
+        (thumb_cy + thumb_r) * SS,
+    );
+    let inner_r = if dragging || hovered { s(3) } else { s(2) };
+    SelectObject(ss_dc, thumb_inner_brush);
+    let _ = Ellipse(
+        ss_dc,
+        (thumb_cx - inner_r) * SS,
+        (thumb_cy - inner_r) * SS,
+        (thumb_cx + inner_r) * SS,
+        (thumb_cy + inner_r) * SS,
+    );
+
+    SelectObject(ss_dc, old_brush);
+    SelectObject(ss_dc, old_pen);
+    let _ = DeleteObject(track_bg_brush);
+    let _ = DeleteObject(accent_brush);
+    let _ = DeleteObject(thumb_outer_brush);
+    let _ = DeleteObject(thumb_inner_brush);
+
+    // 键盘焦点：绘制一圈主题色细描边，表明当前可用方向键调节。
+    if focused {
+        let ring_w = s(1).max(1);
+        let ring_pen = CreatePen(PS_SOLID, ring_w * SS, COLORREF(C_ACCENT));
+        let old_p = SelectObject(ss_dc, ring_pen);
+        let old_b = SelectObject(ss_dc, GetStockObject(NULL_BRUSH));
+        let inset = s(2);
+        let _ = RoundRect(
+            ss_dc,
+            inset * SS,
+            inset * SS,
+            (w - inset) * SS,
+            (h - inset) * SS,
+            s(4) * SS,
+            s(4) * SS,
+        );
+        SelectObject(ss_dc, old_b);
+        SelectObject(ss_dc, old_p);
+        let _ = DeleteObject(ring_pen);
+    }
+
+    // 缩回 1x 叠到窗口 DC。
+    let old_mode = SetStretchBltMode(hdc, HALFTONE);
+    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+    let _ = StretchBlt(hdc, 0, 0, w, h, ss_dc, 0, 0, ss_w, ss_h, SRCCOPY);
+    let _ = SetStretchBltMode(hdc, STRETCH_BLT_MODE(old_mode));
+
+    SelectObject(ss_dc, old_bmp);
+    let _ = DeleteObject(ss_bmp);
+    let _ = DeleteDC(ss_dc);
+}
+
 unsafe extern "system" fn slider_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -3682,6 +3868,37 @@ unsafe extern "system" fn slider_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     match msg {
+        // 自绘滑杆：完全接管绘制（不再交给系统 TRACKBAR 默认绘制），
+        // 交互/取值/通知仍由 TRACKBAR 处理。
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc.is_invalid() {
+                return LRESULT(0);
+            }
+            // TRACKBAR 拖动滑块时内部只失效旧/新滑块附近的小块区域，BeginPaint
+            // 返回的 DC 会被裁剪到该无效区域，整条重绘也会被裁剪掉，旧滑块像素
+            // 残留在其他位置形成拖影。这里用 GetDC 取只按客户区裁剪的 DC 整条
+            // 重绘，BeginPaint/EndPaint 仅用于校验无效区域。
+            let full_dc = GetDC(hwnd);
+            if !full_dc.is_invalid() {
+                paint_opacity_slider(hwnd, full_dc);
+                let _ = ReleaseDC(hwnd, full_dc);
+            } else {
+                paint_opacity_slider(hwnd, hdc);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_PRINTCLIENT => {
+            // PrintWindow / 截图工具通过 WM_PRINTCLIENT 要求把内容画到指定 DC。
+            let hdc = HDC(wp.0 as *mut _);
+            if !hdc.is_invalid() {
+                paint_opacity_slider(hwnd, hdc);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN if wp.0 as u16 == VK_TAB.0 => {
             let _ = navigate_with_tab(hwnd);
             LRESULT(0)
@@ -3692,12 +3909,63 @@ unsafe extern "system" fn slider_subclass_proc(
             let _ = handle_edit_undo(hwnd, plain_ctrl_shift_z_down());
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && !(*p).slider_hovered {
+                (*p).slider_hovered = true;
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: HOVER_DEFAULT,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_MOUSELEAVE => {
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && (*p).slider_hovered {
+                (*p).slider_hovered = false;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let parent = GetParent(hwnd).unwrap_or_default();
             let p = state_of(parent);
             if !p.is_null() {
                 (*p).focus_via_keyboard = false;
+                if !(*p).slider_dragging {
+                    (*p).slider_dragging = true;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONUP => {
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && (*p).slider_dragging {
+                (*p).slider_dragging = false;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_CAPTURECHANGED => {
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && (*p).slider_dragging {
+                (*p).slider_dragging = false;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let _ = InvalidateRect(hwnd, None, false);
             DefSubclassProc(hwnd, msg, wp, lp)
         }
         WM_MOUSEWHEEL => {
@@ -4197,11 +4465,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let grip_pen = CreatePen(PS_SOLID, 1, COLORREF(C_TEXT_MUTED));
 
             // 字体
-            let text_font = create_font(-13 * dpi as i32 / 96, false, w!("Microsoft YaHei UI"));
-            let title_font = create_font(-12 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
-            let small_font = create_font(-10 * dpi as i32 / 96, false, w!("Microsoft YaHei UI"));
+            let text_font = create_font(-14 * dpi as i32 / 96, false, w!("Microsoft YaHei UI"));
+            let title_font = create_font(-14 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
+            let small_font = create_font(-12 * dpi as i32 / 96, false, w!("Microsoft YaHei UI"));
             let symbol_font =
-                create_symbol_font(-11 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
+                create_symbol_font(-13 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
 
             let state_box = Box::new(AppState {
                 hwnd,
@@ -4235,6 +4503,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 hovered_btn: HWND::default(),
                 hover_tracking: HWND::default(),
                 focus_via_keyboard: false,
+                slider_hovered: false,
+                slider_dragging: false,
                 cleared_snapshot: None,
                 edit_history: EditHistory::new(),
                 ime: ImeInlineState::new(),
