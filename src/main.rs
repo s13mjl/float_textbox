@@ -3369,11 +3369,67 @@ unsafe extern "system" fn text_edit_subclass_proc(
             }
             return DefSubclassProc(hwnd, msg, wp, lp);
         }
-        WM_PAINT | WM_PRINT | WM_PRINTCLIENT => {
+        WM_PAINT => {
             // 分层窗口的子控件可能经 WM_PRINT / WM_PRINTCLIENT 而不是 WM_PAINT 绘制；
             // 输入法钩子也可能在窗口过程返回后重设选区。三条绘制路径统一在绘制前
             // 把非空选区折叠为光标，避免任何路径画出蓝色选区底框。仅当选区非空时
             // 修改，折叠后即不再触发重绘，不会循环。
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && (*p).ime.active {
+                collapse_edit_selection(hwnd);
+            }
+            // 拖动缩放期间：EDIT 默认的“先擦背景、再画文字”分步绘制若恰好被
+            // DWM 在两步之间合成，会闪出一帧空白/半成品文字。此时改用双缓冲：
+            // 通过 WM_PRINTCLIENT 把背景和文字完整画进离屏位图，再一次性 BitBlt
+            // 到窗口，保证每一帧都是完整内容。非缩放时仍走 EDIT 默认增量绘制。
+            if !p.is_null() && (*p).resizing {
+                let mut rect = RECT::default();
+                if GetClientRect(hwnd, &mut rect).is_ok() {
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    if w > 0 && h > 0 {
+                        let client_dc = GetDC(hwnd);
+                        if !client_dc.is_invalid() {
+                            let mem_dc = CreateCompatibleDC(client_dc);
+                            let bmp = CreateCompatibleBitmap(client_dc, w, h);
+                            if !mem_dc.is_invalid() && !bmp.is_invalid() {
+                                let old_bmp = SelectObject(mem_dc, bmp);
+                                let full = RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: w,
+                                    bottom: h,
+                                };
+                                FillRect(mem_dc, &full, (*p).bg_brush);
+                                let _ = DefSubclassProc(
+                                    hwnd,
+                                    WM_PRINTCLIENT,
+                                    WPARAM(mem_dc.0 as usize),
+                                    LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
+                                );
+                                let _ = BitBlt(client_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                                SelectObject(mem_dc, old_bmp);
+                                let _ = DeleteObject(bmp);
+                                let _ = DeleteDC(mem_dc);
+                                let _ = ReleaseDC(hwnd, client_dc);
+                                let _ = ValidateRect(hwnd, None);
+                                return LRESULT(0);
+                            }
+                            if !bmp.is_invalid() {
+                                let _ = DeleteObject(bmp);
+                            }
+                            if !mem_dc.is_invalid() {
+                                let _ = DeleteDC(mem_dc);
+                            }
+                            let _ = ReleaseDC(hwnd, client_dc);
+                        }
+                    }
+                }
+            }
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        WM_PRINT | WM_PRINTCLIENT => {
             let parent = GetParent(hwnd).unwrap_or_default();
             let p = state_of(parent);
             if !p.is_null() && (*p).ime.active {
