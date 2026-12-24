@@ -523,6 +523,9 @@ unsafe fn apply_resize(hwnd: HWND) {
     if width == current_w && height == current_h {
         return;
     }
+    // SWP_NOREDRAW + SWP_NOCOPYBITS：缩放过程由下面的 RedrawWindow 统一同步
+    // 重绘，禁止系统在 SetWindowPos 阶段把旧表面内容拷贝到新尺寸或提前失效
+    // 重绘，否则分层窗口会在重绘前先合成一帧旧/残缺的正文内容，表现为文字闪烁。
     let _ = SetWindowPos(
         hwnd,
         None,
@@ -530,16 +533,14 @@ unsafe fn apply_resize(hwnd: HWND) {
         start_rect.top,
         width,
         height,
-        SWP_NOZORDER | SWP_NOACTIVATE,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS,
     );
-    // 改变窗口尺寸会让 DWM 重新合成边框，无边框属性可能被重置。
-    // 必须在同步重绘之前重新声明，否则这一帧可能先画出白边再被覆盖。
-    // 缩放是高频操作，这里只做属性声明，不触发 SWP_FRAMECHANGED 重排。
-    disable_dwm_border(hwnd);
     // 尺寸、子控件位置和圆角区域都已经变化，立即把整窗和所有子控件
     // 同步重画到新位置。仅调用 InvalidateRect 时，WM_PAINT 的优先级
     // 低于持续到达的鼠标消息，拖动期间会积压出一连串中间状态，屏幕上
     // 交替出现旧位置的正文和新背景，看起来就是画面撕裂。
+    // 注：disable_dwm_border 不在此处逐步调用（每步两次 DwmSetWindowAttribute
+    // 会让 DWM 反复重新合成边框），改在缩放结束时调用一次。
     let _ = RedrawWindow(
         hwnd,
         None,
@@ -2010,7 +2011,7 @@ impl LayoutBatch {
                     y,
                     w,
                     h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS,
                 )
             } {
                 Ok(next) => {
@@ -2051,7 +2052,7 @@ fn place_now(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             y,
             w,
             h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS,
         )
     };
 }
@@ -4894,6 +4895,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
+            // 缩放结束统一重新声明无边框属性（缩放过程中逐步调用会让 DWM 反复重合成）。
+            disable_dwm_border(hwnd);
             LRESULT(0)
         }
 
@@ -4907,6 +4910,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let p = state_of(hwnd);
             (*p).resizing = false;
             let _ = KillTimer(hwnd, TIMER_RESIZE);
+            disable_dwm_border(hwnd);
             LRESULT(0)
         }
 
