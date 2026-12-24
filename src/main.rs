@@ -1005,14 +1005,137 @@ fn scroll_geometry_from_state(
 }
 
 // 绘制自绘滚动条。返回是否绘制了滑块。
+// 4 倍超采样绘制小形状：在放大 4 倍的临时位图上用 GDI 画形状（底色填 bg），
+// 再用 HALFTONE 缩回 1x 叠到目标 DC，得到平滑的抗锯齿边缘。
+unsafe fn draw_supersampled_shape(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bg: HBRUSH,
+    draw: impl FnOnce(HDC, i32),
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    const SS: i32 = 4;
+    let ss_w = w * SS;
+    let ss_h = h * SS;
+    let ss_dc = CreateCompatibleDC(hdc);
+    let ss_bmp = CreateCompatibleBitmap(hdc, ss_w, ss_h);
+    if ss_dc.is_invalid() || ss_bmp.is_invalid() {
+        if !ss_bmp.is_invalid() {
+            let _ = DeleteObject(ss_bmp);
+        }
+        if !ss_dc.is_invalid() {
+            let _ = DeleteDC(ss_dc);
+        }
+        return;
+    }
+    let old_bmp = SelectObject(ss_dc, ss_bmp);
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: ss_w,
+        bottom: ss_h,
+    };
+    FillRect(ss_dc, &full, bg);
+    draw(ss_dc, SS);
+
+    // 注意：StretchBlt 时 ss_bmp 必须仍选在 ss_dc 中，否则源 DC 里是默认
+    // 1x1 单色位图，会把垃圾像素缩回目标区域。缩完再恢复旧位图并释放。
+    let old_mode = SetStretchBltMode(hdc, HALFTONE);
+    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+    let _ = StretchBlt(hdc, x, y, w, h, ss_dc, 0, 0, ss_w, ss_h, SRCCOPY);
+    let _ = SetStretchBltMode(hdc, STRETCH_BLT_MODE(old_mode));
+
+    SelectObject(ss_dc, old_bmp);
+    let _ = DeleteObject(ss_bmp);
+    let _ = DeleteDC(ss_dc);
+}
+
+// 抗锯齿实心三角形（超采样绘制），用于滚动条上下箭头。
+unsafe fn draw_aa_triangle(hdc: HDC, tri: &[POINT; 3], fg: HBRUSH, bg: HBRUSH) {
+    let mut min_x = tri[0].x;
+    let mut max_x = tri[0].x;
+    let mut min_y = tri[0].y;
+    let mut max_y = tri[0].y;
+    for p in tri.iter().skip(1) {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    // 外扩 1px 包围盒，避免多边形边界像素被裁掉。
+    let x = min_x - 1;
+    let y = min_y - 1;
+    let w = (max_x - min_x) + 3;
+    let h = (max_y - min_y) + 3;
+    draw_supersampled_shape(hdc, x, y, w, h, bg, |ss_dc, ss| unsafe {
+        let scaled: Vec<POINT> = tri
+            .iter()
+            .map(|p| POINT {
+                x: (p.x - x) * ss,
+                y: (p.y - y) * ss,
+            })
+            .collect();
+        let old_pen = SelectObject(ss_dc, GetStockObject(NULL_PEN));
+        let old_brush = SelectObject(ss_dc, fg);
+        let _ = Polygon(ss_dc, &scaled);
+        SelectObject(ss_dc, old_brush);
+        SelectObject(ss_dc, old_pen);
+    });
+}
+
 unsafe fn paint_scroll_bar(hwnd: HWND, hdc: HDC, paint: &ScrollBarPaint) -> bool {
     let mut client = RECT::default();
     if GetClientRect(hwnd, &mut client).is_err() {
         return false;
     }
+    let client_w = client.right - client.left;
     let client_h = client.bottom - client.top;
+    if client_w <= 0 || client_h <= 0 {
+        return false;
+    }
+
+    // 双缓冲：整条滚动条（轨道 + 箭头 + 滑块）先画到离屏位图，最后一次性 BitBlt
+    // 到窗口 DC。拖动滑块时重绘非常频繁，直接往窗口 DC 分步绘制（先 FillRect
+    // 擦掉整条轨道再重画箭头/滑块）会让中间“滑块消失”的状态被 DWM 合成出来，
+    // 表现为拖动时持续闪烁。
+    let mem_dc = CreateCompatibleDC(hdc);
+    let mem_bmp = CreateCompatibleBitmap(hdc, client_w, client_h);
+    let mut buffered = false;
+    let mut old_bmp = HGDIOBJ::default();
+    let target = if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
+        old_bmp = SelectObject(mem_dc, mem_bmp);
+        if old_bmp.is_invalid() {
+            let _ = DeleteObject(mem_bmp);
+            let _ = DeleteDC(mem_dc);
+            hdc
+        } else {
+            buffered = true;
+            mem_dc
+        }
+    } else {
+        if !mem_bmp.is_invalid() {
+            let _ = DeleteObject(mem_bmp);
+        }
+        if !mem_dc.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+        }
+        hdc
+    };
+
+    // 以下全部以离屏缓冲左上角为原点绘制。
+    let local = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
     // 轨道铺满整个滚动条区域，颜色与编辑区背景一致。
-    FillRect(hdc, &client, paint.track);
+    FillRect(target, &local, paint.track);
     // 命中判定、绘制和几何计算必须用同一个箭头高度，否则会出现
     // “画了箭头但点不到”或“箭头压在滑块上”的错位。
     let arrow = effective_arrow(paint.arrow_size(), client_h);
@@ -1020,46 +1143,60 @@ unsafe fn paint_scroll_bar(hwnd: HWND, hdc: HDC, paint: &ScrollBarPaint) -> bool
     // 否则用户会失去“单行步进”这个能力。
     // 滚动位置决定箭头是否还有用：到顶时上箭头变暗，到底时下箭头变暗。
     let state = edit_scroll_state(paint.edit);
-    draw_scroll_arrows(hdc, &client, paint, arrow, state);
-    let Some(geom) =
+    draw_scroll_arrows(target, &local, paint, arrow, state);
+
+    let mut drew_thumb = false;
+    if let Some(geom) =
         state.and_then(|s| scroll_geometry_from_state(s, client_h, paint.min_thumb_h(), arrow))
-    else {
-        return false;
-    };
-    let brush = if paint.hovered || paint.dragging {
-        paint.thumb_hover
-    } else {
-        paint.thumb
-    };
-    // 滑块左右各留 2 像素，边距让滑块看起来更贴合深色风格。
-    let mut rect = RECT {
-        left: client.left + 2,
-        top: geom.thumb_top,
-        right: client.right - 2,
-        bottom: geom.thumb_top + geom.thumb_h,
-    };
-    if rect.right <= rect.left {
-        rect.right = rect.left + 1;
+    {
+        let brush = if paint.hovered || paint.dragging {
+            paint.thumb_hover
+        } else {
+            paint.thumb
+        };
+        // 滑块左右各留 2 像素，边距让滑块看起来更贴合深色风格。
+        let mut rect = RECT {
+            left: local.left + 2,
+            top: geom.thumb_top,
+            right: local.right - 2,
+            bottom: geom.thumb_top + geom.thumb_h,
+        };
+        if rect.right <= rect.left {
+            rect.right = rect.left + 1;
+        }
+        if rect.bottom <= rect.top {
+            rect.bottom = rect.top + 1;
+        }
+        // 抗锯齿圆角滑块：4 倍超采样绘制，避免 GDI RoundRect 的阶梯锯齿。
+        // 用 NULL_PEN 去掉描边，否则会留下一条比背景更亮的硬边。
+        let radius = (rect.right - rect.left).min(rect.bottom - rect.top) / 2;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        draw_supersampled_shape(
+            target,
+            rect.left,
+            rect.top,
+            w,
+            h,
+            paint.track,
+            |ss_dc, ss| unsafe {
+                let old_brush = SelectObject(ss_dc, brush);
+                let old_pen = SelectObject(ss_dc, GetStockObject(NULL_PEN));
+                let _ = RoundRect(ss_dc, 0, 0, w * ss, h * ss, radius * ss, radius * ss);
+                SelectObject(ss_dc, old_pen);
+                SelectObject(ss_dc, old_brush);
+            },
+        );
+        drew_thumb = true;
     }
-    if rect.bottom <= rect.top {
-        rect.bottom = rect.top + 1;
+
+    if buffered {
+        let _ = BitBlt(hdc, 0, 0, client_w, client_h, target, 0, 0, SRCCOPY);
+        SelectObject(target, old_bmp);
+        let _ = DeleteObject(mem_bmp);
+        let _ = DeleteDC(mem_dc);
     }
-    // 圆角滑块。用 NULL_PEN 去掉描边，否则会留下一条比背景更亮的硬边。
-    let old_brush = SelectObject(hdc, brush);
-    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    let radius = (rect.right - rect.left).min(rect.bottom - rect.top) / 2;
-    let _ = RoundRect(
-        hdc,
-        rect.left,
-        rect.top,
-        rect.right,
-        rect.bottom,
-        radius,
-        radius,
-    );
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-    true
+    drew_thumb
 }
 
 // 绘制上下箭头按钮。系统滚动条的这个能力不能因为自绘而丢失：
@@ -1109,8 +1246,8 @@ unsafe fn draw_scroll_arrows(
     };
     // 箭头用文字绘制时基线和对齐都很难控制，改用三角形多边形：
     // 上箭头三个顶点朝上，下箭头朝下，形状与系统滚动条一致。
+    // 直接 GDI Polygon 绘制有阶梯锯齿，改为超采样抗锯齿绘制。
     let cx = client.left + w / 2;
-    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
 
     // 上箭头：顶点在上，底边在下。按钮占 [client.top, client.top + arrow)。
     let up = [
@@ -1127,9 +1264,7 @@ unsafe fn draw_scroll_arrows(
             y: client.top + (arrow - half) / 2 + half,
         },
     ];
-    let old_brush = SelectObject(hdc, up_brush);
-    let _ = Polygon(hdc, &up);
-    SelectObject(hdc, old_brush);
+    draw_aa_triangle(hdc, &up, up_brush, paint.track);
 
     // 下箭头：顶边在上，顶点在下。按钮占 [client.bottom - arrow, client.bottom)。
     let bottom = client.bottom;
@@ -1148,11 +1283,7 @@ unsafe fn draw_scroll_arrows(
             y: down_top + (arrow - half) / 2 + half,
         },
     ];
-    let old_brush = SelectObject(hdc, down_brush);
-    let _ = Polygon(hdc, &down);
-
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
+    draw_aa_triangle(hdc, &down, down_brush, paint.track);
 }
 
 // Shift+滚轮统一在这里处理，编辑框、按钮、滑块和标题栏空白处都可用。
@@ -1416,7 +1547,7 @@ fn count_chars(text: &[u16]) -> usize {
 }
 
 // ---- 字体创建 ----
-fn create_font(height: i32, bold: bool, face: PCWSTR) -> HFONT {
+fn create_font_quality(height: i32, bold: bool, face: PCWSTR, quality: FONT_QUALITY) -> HFONT {
     unsafe {
         CreateFontW(
             height,
@@ -1434,11 +1565,21 @@ fn create_font(height: i32, bold: bool, face: PCWSTR) -> HFONT {
             DEFAULT_CHARSET.0 as u32,
             OUT_DEFAULT_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
+            quality.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             face,
         )
     }
+}
+
+fn create_font(height: i32, bold: bool, face: PCWSTR) -> HFONT {
+    create_font_quality(height, bold, face, CLEARTYPE_QUALITY)
+}
+
+// 符号字形（✕ / — / 顶）使用灰度抗锯齿：ClearType 在深色背景上会在斜线边缘
+// 产生橙/蓝彩边，看起来发虚发毛；灰度抗锯齿边缘平滑且无彩边。
+fn create_symbol_font(height: i32, bold: bool, face: PCWSTR) -> HFONT {
+    create_font_quality(height, bold, face, ANTIALIASED_QUALITY)
 }
 
 // ---- 图标生成：圆角蓝色方块 + 白色 "T" ----
@@ -2045,7 +2186,7 @@ fn rebuild_fonts(state: &mut AppState) -> ([(HWND, HFONT); 2], [HFONT; 4]) {
     let text_font = create_font(-13 * dpi / 96, false, w!("Microsoft YaHei UI"));
     let title_font_local = create_font(-12 * dpi / 96, true, w!("Microsoft YaHei UI"));
     let small_font = create_font(-10 * dpi / 96, false, w!("Microsoft YaHei UI"));
-    let symbol_font = create_font(-11 * dpi / 96, true, w!("Microsoft YaHei UI"));
+    let symbol_font = create_symbol_font(-11 * dpi / 96, true, w!("Microsoft YaHei UI"));
 
     // 单个字体创建失败时保留旧句柄；不能先删除旧字体，否则控件仍引用已释放对象。
     let mut old_fonts = [HFONT::default(); 4];
@@ -4059,7 +4200,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let text_font = create_font(-13 * dpi as i32 / 96, false, w!("Microsoft YaHei UI"));
             let title_font = create_font(-12 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
             let small_font = create_font(-10 * dpi as i32 / 96, false, w!("Microsoft YaHei UI"));
-            let symbol_font = create_font(-11 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
+            let symbol_font =
+                create_symbol_font(-11 * dpi as i32 / 96, true, w!("Microsoft YaHei UI"));
 
             let state_box = Box::new(AppState {
                 hwnd,
