@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -93,6 +94,8 @@ const TIMER_UPDATE_COUNT: usize = 1;
 const TIMER_CLEAR_NOTICE: usize = 2;
 // 缩放拖动期间的兜底刷新定时器。
 const TIMER_RESIZE: usize = 3;
+// 启动后延迟验证 Windows 11 DWM 抗锯齿圆角是否实际生效；不生效则回退窗口区域裁剪。
+const TIMER_DWM_ROUND_CHECK: usize = 5;
 const TEXT_LIMIT: usize = 1_000_000;
 
 // ---- 撤销/重做 ----
@@ -162,6 +165,10 @@ struct AppState {
     // 文本编辑的多级撤销/重做历史。标准 EDIT 只有单级原生撤销，
     // 不能提供多级撤销和重做，因此由应用自己记录。
     edit_history: EditHistory,
+    // 输入法内联合成状态。标准 EDIT 默认让输入法显示独立的浮动拼写窗口，
+    // 导致选中文本后输入拼音字母不会立刻替换选区；接管内联预编辑串后由
+    // 应用自己把 GCS_COMPSTR 实时写入 EDIT，并跟踪其在文中的位置。
+    ime: ImeInlineState,
     // 字符计数专用的复用缓冲。长文本每次变化都会重新读取全文；若每次
     // 都新建 Vec，接近上限时会反复分配并复制约 2 MB。
     count_scratch: Vec<u16>,
@@ -177,6 +184,12 @@ struct AppState {
     // 相同，但两者互不干扰：Shift+滚轮调透明度，普通滚轮滚正文。
     text_wheel_remainder: i32,
     region_key: Option<(i32, i32, i32)>,
+    // DWM 抗锯齿圆角是否已确认生效。生效时不再用 1-bit 窗口区域裁剪圆角。
+    dwm_round_active: bool,
+    // 是否已完成一次圆角生效检测（未完成前不套区域裁剪，给 DWM 圆角留出空间）。
+    dwm_round_checked: bool,
+    // 窗口暂不可见时的检测重试次数。
+    dwm_round_retries: u32,
     // 最小化期间显示器布局可能变化；恢复时先夹取一次工作区，避免窗口
     // 回到已经拔掉的显示器上。
     restore_visibility_fix: bool,
@@ -196,6 +209,42 @@ struct ClearedSnapshot {
     text: Vec<u16>,
     selection_start: usize,
     selection_end: usize,
+}
+
+// 内联输入法合成（预编辑串）的跟踪状态。所有下标均为 EDIT 文本中的 UTF-16 码元偏移。
+struct ImeInlineState {
+    // 当前是否正处于合成过程中。收到 WM_IME_ENDCOMPOSITION、焦点离开或程序
+    // 主动改写文本时清零，避免过期的区间被用来替换正文。
+    active: bool,
+    // 本次合成是否已经收到 GCS_RESULTSTR（候选词上屏）。用于在
+    // WM_IME_ENDCOMPOSITION 区分“正常提交”与“ESC 取消”。
+    committed: bool,
+    // 当前预编辑串（compStr）在 EDIT 文本中占据的区间 [range_start, range_end)。
+    // 开始合成时先指向用户原本的选区，因此第一次输入字母就会替换选区。
+    range_start: usize,
+    range_end: usize,
+    // 合成开始前选区中的原文，按 ESC 取消合成时原样还原。
+    orig_sel_text: Vec<u16>,
+    // 标记当前正在执行应用自己的内部编辑操作（替换/撤销/恢复选区）。只有这段时间
+    // 内允许非空 EM_SETSEL 通过，其余来源（如输入法钩子）的选中请求一律折叠成光标。
+    editing: bool,
+    // 正在用退格逐字删除旧预编辑串的中间阶段：抑制父窗口 EN_CHANGE 的滚动条/计数
+    // 刷新，等最终插入新内容时再统一触发一次。
+    silent_edits: bool,
+}
+
+impl ImeInlineState {
+    fn new() -> Self {
+        Self {
+            active: false,
+            committed: false,
+            range_start: 0,
+            range_end: 0,
+            orig_sel_text: Vec::new(),
+            editing: false,
+            silent_edits: false,
+        }
+    }
 }
 
 // 一次文本修改。pos 是 UTF-16 码元偏移；removed 是修改前该位置的内容，
@@ -1484,9 +1533,10 @@ fn create_app_icon(size: i32) -> HICON {
 // 对顶层窗口绘制一圈系统描边（失焦时尤其明显，呈白色或浅灰色）。
 // DWMWA_BORDER_COLOR 设为 DWMWA_COLOR_NONE 表示“不绘制边框”。
 //
-// 同时关闭 Windows 11 的窗口圆角：圆角由 DWM 合成在窗口外沿，而本程序
-// 用 SetWindowRgn 自己做圆角，两者叠加会在边角留下一圈细缝，看上去像
-// 一条浅色描边。DWMWCP_DONOTROUND 让 DWM 不再叠加自己的圆角。
+// 同时请求 Windows 11 的 DWM 合成圆角（DWMWCP_ROUND）：DWM 的圆角带抗锯齿，
+// 比 SetWindowRgn(CreateRoundRectRgn) 的 1-bit 区域裁剪平滑得多。DWM 圆角是否
+// 实际生效由启动后的 verify_dwm_round 采样角像素确认；若不生效（如 Windows 10
+// 或分层窗口受限），再回退到 SetWindowRgn 区域裁剪，保证不会退化成直角。
 //
 // 这两个属性从 Windows 11 才支持，早期版本调用失败属于预期情况，直接忽略。
 fn disable_dwm_border(hwnd: HWND) {
@@ -1498,7 +1548,7 @@ fn disable_dwm_border(hwnd: HWND) {
             &color as *const u32 as *const core::ffi::c_void,
             mem::size_of::<u32>() as u32,
         );
-        let corner = DWMWCP_DONOTROUND;
+        let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -1566,6 +1616,11 @@ unsafe fn update_region_for_state(p: *mut AppState, w: i32, h: i32) {
     if p.is_null() {
         return;
     }
+    // DWM 抗锯齿圆角已生效时不能用 1-bit 区域裁剪（否则又变回锯齿，且与 DWM
+    // 圆角叠加会出细缝）；尚未完成生效检测时也先不套区域，给 DWM 圆角留出空间。
+    if (*p).dwm_round_active || !(*p).dwm_round_checked {
+        return;
+    }
     let hwnd = (*p).hwnd;
     let radius = 10 * (*p).dpi as i32 / 96;
     let key = (w, h, radius);
@@ -1575,6 +1630,106 @@ unsafe fn update_region_for_state(p: *mut AppState, w: i32, h: i32) {
     // 只有区域真正切换成功才记住尺寸；否则下次 WM_SIZE 仍会重试。
     if apply_rounded_region(hwnd, w, h, radius) {
         (*p).region_key = Some(key);
+    }
+}
+
+// 启动后验证 DWM 抗锯齿圆角是否真正生效。
+//
+// 若生效：窗口左上角圆角弧线之外（如 (left+1, top+1)）应完全透出桌面，屏幕像素
+// 与窗口外紧邻的桌面参考像素一致；若未生效（窗口仍是直角），该像素是标题栏
+// 背景色按当前不透明度叠加到桌面上的混合色。据此判断，不生效时回退到窗口区域。
+unsafe fn verify_dwm_round(hwnd: HWND) {
+    let p = state_of(hwnd);
+    if p.is_null() {
+        return;
+    }
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if (*p).dwm_round_retries < 10 {
+            (*p).dwm_round_retries += 1;
+            let _ = SetTimer(hwnd, TIMER_DWM_ROUND_CHECK, 150, None);
+            return;
+        }
+        // 多次重试仍不可见：按未生效处理，回退区域裁剪。
+        (*p).dwm_round_active = false;
+        (*p).dwm_round_checked = true;
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_ok() {
+            (*p).region_key = None;
+            update_region_for_state(p, client.right, client.bottom);
+        }
+        return;
+    }
+    let _ = KillTimer(hwnd, TIMER_DWM_ROUND_CHECK);
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() {
+        (*p).dwm_round_active = false;
+        (*p).dwm_round_checked = true;
+        return;
+    }
+
+    let screen_dc = GetDC(None);
+    if screen_dc.is_invalid() {
+        (*p).dwm_round_active = false;
+        (*p).dwm_round_checked = true;
+        return;
+    }
+    let corner = GetPixel(screen_dc, wr.left + 1, wr.top + 1);
+    // 窗口外的桌面参考点：优先左上外侧，越界/失败时依次换其它外侧方向。
+    let ref_pts = [
+        (wr.left - 4, wr.top + 1),
+        (wr.left + 1, wr.top - 4),
+        (wr.right + 4, wr.top + 1),
+        (wr.left + 1, wr.bottom + 4),
+    ];
+    let mut desk = COLORREF(CLR_INVALID);
+    for (rx, ry) in ref_pts {
+        let c = GetPixel(screen_dc, rx, ry);
+        if c.0 != CLR_INVALID {
+            desk = c;
+            break;
+        }
+    }
+    let _ = ReleaseDC(None, screen_dc);
+
+    let mut rounded = false;
+    if corner.0 != CLR_INVALID && desk.0 != CLR_INVALID {
+        let ch = |c: COLORREF, shift: u32| ((c.0 >> shift) & 0xFF) as i32;
+        let alpha = if (*p).last_alpha == 0 {
+            255
+        } else {
+            (*p).last_alpha as i32
+        };
+        let bar = COLORREF(C_BAR);
+        let dist_to_desk = (ch(corner, 0) - ch(desk, 0)).abs()
+            + (ch(corner, 8) - ch(desk, 8)).abs()
+            + (ch(corner, 16) - ch(desk, 16)).abs();
+        // 未圆角时角像素 = 标题栏背景色 * alpha + 桌面色 * (255 - alpha)
+        let dist_to_blend = ((ch(corner, 0)
+            - (ch(bar, 0) * alpha + ch(desk, 0) * (255 - alpha)) / 255)
+            .abs())
+            + ((ch(corner, 8) - (ch(bar, 8) * alpha + ch(desk, 8) * (255 - alpha)) / 255).abs())
+            + ((ch(corner, 16) - (ch(bar, 16) * alpha + ch(desk, 16) * (255 - alpha)) / 255).abs());
+        rounded = dist_to_desk <= dist_to_blend;
+    }
+
+    (*p).dwm_round_active = rounded;
+    (*p).dwm_round_checked = true;
+    if rounded {
+        // 清除任何可能已存在的窗口区域，避免与 DWM 圆角叠加出细缝或锯齿。
+        let _ = SetWindowRgn(hwnd, HRGN::default(), false);
+        (*p).region_key = None;
+        let _ = RedrawWindow(
+            hwnd,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    } else {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_ok() {
+            (*p).region_key = None;
+            update_region_for_state(p, client.right, client.bottom);
+        }
     }
 }
 
@@ -2133,6 +2288,7 @@ fn clear_text(hwnd: HWND) {
         // 因此这里只通过裸指针读写，不跨调用持有 &mut。
         // 清空本身不进入多级编辑历史：它由 cleared_snapshot 单独提供
         // 一次 Ctrl+Z 恢复，恢复后历史重新以恢复内容为基准。
+        reset_ime_inline(p);
         (*p).edit_history.suppress = true;
         let cleared = set_text_wide(text_edit, &[]);
         (*p).edit_history.suppress = false;
@@ -2203,6 +2359,7 @@ fn undo_clear(hwnd: HWND) -> bool {
         let text = &snapshot.text;
         // 恢复清空是程序化修改，不进入多级历史；恢复后历史以恢复内容
         // 为基准重新开始。
+        reset_ime_inline(p);
         (*p).edit_history.suppress = true;
         let restored = set_text_wide(hwnd, text);
         (*p).edit_history.suppress = false;
@@ -2221,12 +2378,15 @@ fn undo_clear(hwnd: HWND) -> bool {
         let len = text.len();
         let selection_start = snapshot.selection_start.min(len);
         let selection_end = snapshot.selection_end.min(len);
+        // 这是应用主动恢复的选区，临时放行 EM_SETSEL 的非空选区拦截。
+        (*p).ime.editing = true;
         send(
             hwnd,
             EM_SETSEL,
             WPARAM(selection_start),
             LPARAM(selection_end as isize),
         );
+        (*p).ime.editing = false;
         send(hwnd, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
         // 已经有恢复文本的完整副本，直接据此更新计数，避免 update_count
         // 再次向编辑框读取并复制一遍大段文本。
@@ -2330,7 +2490,10 @@ unsafe fn apply_edit_history(edit: HWND, redo: bool) -> bool {
 
     let mut replacement_wide = replacement.clone();
     replacement_wide.push(0);
+    reset_ime_inline(p);
     (*p).edit_history.suppress = true;
+    // 撤销/重做自身的区间替换需要非空 EM_SETSEL，临时放行拦截。
+    (*p).ime.editing = true;
     let _ = send(edit, EM_SETSEL, WPARAM(step.pos), LPARAM(end as isize));
     // wParam = FALSE：不把这次替换写入 EDIT 的原生撤销队列。
     let _ = send(
@@ -2339,6 +2502,7 @@ unsafe fn apply_edit_history(edit: HWND, redo: bool) -> bool {
         WPARAM(0),
         LPARAM(replacement_wide.as_ptr() as isize),
     );
+    (*p).ime.editing = false;
     let caret = step.pos + replacement.len();
     let _ = send(edit, EM_SETSEL, WPARAM(caret), LPARAM(caret as isize));
     let _ = send(edit, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
@@ -2671,6 +2835,390 @@ fn show_tray_menu(hwnd: HWND) {
     }
 }
 
+// ---- 输入法内联合成（IMM32 内联预编辑串） ----
+// 默认情况下，标准 EDIT 会把 WM_IME_SETCONTEXT 原样传给 DefWindowProc，其中带有
+// ISC_SHOWUICOMPOSITIONWINDOW 标志，于是微软拼音等输入法只把拼音字母画在独立的
+// 浮动合成窗口（MSCTFIME Composition）里，直到选定候选词才修改 EDIT 正文。
+// 这里清除该标志，并在 WM_IME_COMPOSITION 中自行把 GCS_COMPSTR 实时替换进 EDIT，
+// 实现“选中文字后一敲拼音字母就立刻替换选区”的内联输入法行为。
+
+unsafe fn reset_ime_inline(p: *mut AppState) {
+    if !p.is_null() {
+        (*p).ime.active = false;
+        (*p).ime.committed = false;
+        (*p).ime.range_start = 0;
+        (*p).ime.range_end = 0;
+        (*p).ime.orig_sel_text.clear();
+        (*p).ime.editing = false;
+        (*p).ime.silent_edits = false;
+    }
+}
+
+// 内联合成期间确保 EDIT 没有非空选区（选区会被系统画成蓝色底框）。
+unsafe fn collapse_edit_selection(edit: HWND) {
+    let (s, e) = edit_selection_utf16(edit);
+    if s != e {
+        let caret = e.max(s);
+        let _ = send(edit, EM_SETSEL, WPARAM(caret), LPARAM(caret as isize));
+    }
+}
+
+unsafe fn edit_selection_utf16(edit: HWND) -> (usize, usize) {
+    // EM_GETSEL 返回值只保留 16 位坐标，长文本必须用两个 DWORD 指针参数获取。
+    let mut start = 0u32;
+    let mut end = 0u32;
+    let _ = send(
+        edit,
+        EM_GETSEL,
+        WPARAM((&mut start as *mut u32) as usize),
+        LPARAM((&mut end as *mut u32) as isize),
+    );
+    (start as usize, end as usize)
+}
+
+unsafe fn get_composition_string_wide(
+    himc: HIMC,
+    kind: IME_COMPOSITION_STRING,
+) -> Option<Vec<u16>> {
+    // 首参返回值为所需字节数；传空缓冲和 0 长度先查询长度。负数是 IMM 错误码，
+    // 与“合法的空字符串（返回 0）”区分开，避免读取失败时误把正文清空。
+    let bytes = ImmGetCompositionStringW(himc, kind, None, 0);
+    if bytes < 0 {
+        return None;
+    }
+    if bytes == 0 {
+        return Some(Vec::new());
+    }
+    let units = (bytes as usize) / 2;
+    let mut buf = vec![0u16; units + 1];
+    let got = ImmGetCompositionStringW(
+        himc,
+        kind,
+        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+        (buf.len() * 2) as u32,
+    );
+    if got < 0 {
+        return None;
+    }
+    buf.truncate(((got as usize) / 2).min(units));
+    Some(buf)
+}
+
+// 用 text 替换 EDIT 中 [start, end) 区间，返回替换后光标位置（插入文本末尾）。
+// record_history = false 时临时抑制多级撤销记录：整次拼音合成在撤销历史里只会在
+// 候选上屏（或结束同步）时合并成一条记录，Ctrl+Z 一次即可回到输入拼音前的原文。
+//
+// 注意：这里刻意不使用“EM_SETSEL(start, end) 选中旧文本 + EM_REPLACESEL 替换”的
+// 写法。EDIT 在 EM_SETSEL 把文本设为非空选区的瞬间会直接用 GDI 把选区画成蓝色
+// 高亮（不经过 WM_PAINT），平时会被紧随其后的 WM_PAINT 覆盖掉；但快速连打时
+// WM_PAINT 可能被延迟到下一帧，DWM 就会把这一瞬的蓝色选区合成到屏幕上，表现为
+// 拼音字母外面闪现蓝框、字母闪烁。这里改为全程只使用折叠光标：
+//   1) 光标折叠到区间末尾；
+//   2) 用退格字符（WM_CHAR 0x08）逐字删掉旧内容，光标回退到区间起点；
+//   3) 在折叠光标处 EM_REPLACESEL 插入新内容（折叠选区下即插入）。
+// 整个过程从未产生非空选区，EDIT 没有任何机会画出蓝色选区高亮。
+unsafe fn replace_edit_range(
+    edit: HWND,
+    p: *mut AppState,
+    start: usize,
+    end: usize,
+    text: &[u16],
+    record_history: bool,
+) -> usize {
+    let mut buf = Vec::with_capacity(text.len() + 1);
+    buf.extend_from_slice(text);
+    buf.push(0);
+
+    let prev_suppress = (*p).edit_history.suppress;
+    let prev_editing = (*p).ime.editing;
+    let prev_silent = (*p).ime.silent_edits;
+    (*p).ime.editing = true;
+
+    // 将区间夹取到当前文本长度内，避免越界退格误删区间之外的内容。
+    let text_len = GetWindowTextLengthW(edit).max(0) as usize;
+    let end = end.min(text_len);
+    let start = start.min(end);
+
+    // 删除旧内容阶段：抑制撤销记录与父窗口 EN_CHANGE 刷新，避免每个退格都触发
+    // 一次滚动条重绘 / 计数防抖计时器；最终插入时再统一触发一次。
+    (*p).edit_history.suppress = true;
+    (*p).ime.silent_edits = true;
+
+    // 整个多步替换过程禁止 EDIT 重绘：否则“逐字退格删除 → 插入新串”的中间状态
+    // （拼音变短/短暂消失）会被绘制甚至被 DWM 合成到屏幕上，表现为拼音字母闪烁。
+    // 结束后再恢复重绘并整块刷新一次，屏幕上只出现最终结果。
+    let _ = send(edit, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+
+    // 1) 光标折叠到区间末尾（折叠选区不会绘制任何高亮）。
+    let _ = send(edit, EM_SETSEL, WPARAM(end), LPARAM(end as isize));
+    // 2) 退格逐字删除 [start, end) 旧内容。
+    for _ in start..end {
+        let _ = send(edit, WM_CHAR, WPARAM(0x08), LPARAM(1));
+    }
+
+    // 3) 删除完成，恢复撤销记录开关：最终插入触发的 EN_CHANGE 会把 last_text 与
+    //    最终文本的差异记为一条完整撤销步骤（一次 Ctrl+Z 撤销整次上屏）。
+    (*p).ime.silent_edits = prev_silent;
+    (*p).edit_history.suppress = prev_suppress || !record_history;
+    // 4) 在折叠光标处插入新内容，光标自动落到插入文本末尾。
+    let _ = send(
+        edit,
+        EM_REPLACESEL,
+        WPARAM(0), // FALSE：不写入 EDIT 原生单级撤销队列
+        LPARAM(buf.as_ptr() as isize),
+    );
+
+    (*p).ime.editing = prev_editing;
+    (*p).edit_history.suppress = prev_suppress;
+
+    // 查询实际光标位置（即插入文本末尾），并确保选区处于折叠状态。
+    let (sel_start, sel_end) = edit_selection_utf16(edit);
+    let caret_end = sel_end.max(sel_start);
+    if sel_start != sel_end {
+        let _ = send(
+            edit,
+            EM_SETSEL,
+            WPARAM(caret_end),
+            LPARAM(caret_end as isize),
+        );
+    }
+
+    // 恢复重绘并只刷新一次。
+    let _ = send(edit, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+    let _ = InvalidateRect(edit, None, true);
+    caret_end
+}
+
+unsafe fn ime_begin_inline(edit: HWND, p: *mut AppState) {
+    let (start, end) = edit_selection_utf16(edit);
+    let full = get_text_wide(edit);
+    let s = start.min(full.len());
+    let e = end.min(full.len()).max(s);
+    (*p).ime.orig_sel_text = full[s..e].to_vec();
+    (*p).ime.range_start = s;
+    (*p).ime.range_end = e;
+    (*p).ime.committed = false;
+    (*p).ime.active = true;
+}
+
+// 返回 true 表示已处理，调用方直接返回 LRESULT(0)，不再调用 DefSubclassProc，
+// 从而阻止默认过程（DefWindowProc）把 GCS_RESULTSTR 再插一次或弹出合成窗口。
+unsafe fn handle_ime_composition(edit: HWND, lp: LPARAM) -> bool {
+    let parent = GetParent(edit).unwrap_or_default();
+    let p = state_of(parent);
+    if p.is_null() {
+        return false;
+    }
+    let himc = ImmGetContext(edit);
+    if himc.is_invalid() {
+        return false;
+    }
+
+    if !(*p).ime.active {
+        // 防御性兜底：若某条输入法路径未先发 STARTCOMPOSITION 就发来 COMPOSITION，
+        // 以当前选区作为合成起点初始化，保证选区替换逻辑依然成立。
+        ime_begin_inline(edit, p);
+    }
+
+    let flags = lp.0 as u32;
+    if flags & GCS_RESULTSTR.0 != 0 {
+        let Some(result) = get_composition_string_wide(himc, GCS_RESULTSTR) else {
+            // 极端情况下读取结果串失败：放弃本次内联跟踪，交回默认过程插入，
+            // 同时标记 committed，防止随后的 ENDCOMPOSITION 把已提交文本抹掉。
+            (*p).ime.active = false;
+            (*p).ime.committed = true;
+            let _ = ImmReleaseContext(edit, himc);
+            return false;
+        };
+        let start = (*p).ime.range_start;
+        let end = (*p).ime.range_end;
+        (*p).ime.committed = true;
+        let new_end = replace_edit_range(edit, p, start, end, &result, true);
+        (*p).ime.range_start = start;
+        (*p).ime.range_end = new_end;
+        let _ = send(edit, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+        set_ime_composition_point(edit);
+        let _ = ImmReleaseContext(edit, himc);
+        return true;
+    }
+
+    if flags & GCS_COMPSTR.0 != 0 {
+        // 预编辑串为空时（如退格删完或 ESC 首阶段）替换为空串，自动清掉旧拼音。
+        let comp = get_composition_string_wide(himc, GCS_COMPSTR).unwrap_or_default();
+        let start = (*p).ime.range_start;
+        let end = (*p).ime.range_end;
+        let new_end = replace_edit_range(edit, p, start, end, &comp, false);
+        (*p).ime.range_start = start;
+        (*p).ime.range_end = new_end;
+        let _ = send(edit, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+        set_ime_composition_point(edit);
+        let _ = ImmReleaseContext(edit, himc);
+        return true;
+    }
+
+    let _ = ImmReleaseContext(edit, himc);
+    true
+}
+
+unsafe fn handle_ime_end_composition(edit: HWND) {
+    let parent = GetParent(edit).unwrap_or_default();
+    let p = state_of(parent);
+    if p.is_null() {
+        return;
+    }
+    let was_active = (*p).ime.active;
+    let committed = (*p).ime.committed;
+    let start = (*p).ime.range_start;
+    let end = (*p).ime.range_end;
+    let orig_sel = mem::take(&mut (*p).ime.orig_sel_text);
+    (*p).ime.active = false;
+    (*p).ime.committed = false;
+    (*p).ime.range_start = 0;
+    (*p).ime.range_end = 0;
+    (*p).ime.editing = false;
+    (*p).ime.silent_edits = false;
+
+    if !was_active {
+        return;
+    }
+
+    if !committed && GetFocus() == edit {
+        // 未收到 GCS_RESULTSTR 且焦点仍在编辑框：属于 ESC 取消合成。
+        // 把合成前的选区原文放回，正文和光标选区都回到开始输入拼音前的样子。
+        let new_end = replace_edit_range(edit, p, start, end, &orig_sel, false);
+        // ESC 取消后要恢复原选区，属于应用主动选择，临时放行拦截。
+        (*p).ime.editing = true;
+        let _ = send(edit, EM_SETSEL, WPARAM(start), LPARAM(new_end as isize));
+        (*p).ime.editing = false;
+        let _ = send(edit, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+    }
+    // 对齐多级撤销基准：已提交时 last_text 已与正文一致（此处为空操作）；若合成
+    // 过程中文本变化因 suppress 未入历史，这里同步一次，保证后续撤销差异准确。
+    record_edit_change(edit);
+}
+
+// ---- 屏蔽输入法自带的浮动拼写窗口（MSCTFIME Composition） ----
+// 微软拼音等输入法通过 MSCTF 在同一进程内创建“浮动合成（拼写）窗口”来显示
+// 拼音串。即使清除了 WM_IME_SETCONTEXT 里的 ISC_SHOWUICOMPOSITIONWINDOW，系统
+// 仍可能自行显示这类窗口，叠在我们的内联预编辑串和正文之上。
+// Windows 10/11 有两套默认合成窗口实现：
+//   - msctf.dll:   "MSCTFIME Composition"（传统白底黑框合成窗口）
+//   - msctfui.dll: "MSCTFComposition"（CUAS 现代主题合成窗口，用系统高亮/主题色
+//                  画 1px 蓝色边框并带闪烁光标，快速连打时闪现几帧）
+// 候选词窗口是其它窗口类（TextInputHost / CiceroUIWndFrame / IME_Candidate_Window），
+// 因此只拦截这两个合成窗口类，不影响候选词列表。
+const IME_COMP_SUBCLASS_ID: usize = 0x4D53_4343; // 'MSCC'
+const IME_COMP_WINDOW_CLASSES: [&str; 2] = ["MSCTFIME Composition", "MSCTFComposition"];
+
+fn is_ime_comp_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf);
+        if n <= 0 {
+            return false;
+        }
+        let actual = &buf[..n as usize];
+        for class in IME_COMP_WINDOW_CLASSES {
+            if class.encode_utf16().eq(actual.iter().copied()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe extern "system" fn ime_comp_window_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _uid: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_SHOWWINDOW => {
+            // wParam = TRUE 表示窗口即将被显示；不调用默认过程即可取消这次显示。
+            if wp.0 != 0 {
+                return LRESULT(0);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_WINDOWPOSCHANGING => {
+            // SetWindowPos 也可能通过 SWP_SHOWWINDOW 显示窗口而不走普通 ShowWindow，
+            // 在 WM_WINDOWPOSCHANGING 中把该标志位清掉以拦截显示。
+            if lp.0 != 0 {
+                let pos = &mut *(lp.0 as *mut WINDOWPOS);
+                pos.flags = SET_WINDOW_POS_FLAGS(pos.flags.0 & !SWP_SHOWWINDOW.0);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        _ => DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn enum_ime_comp_window_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+    // 只处理本进程的窗口（lp 为调用方进程 PID）。
+    let target_pid = lp.0 as u32;
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
+    if pid != target_pid {
+        return BOOL(1);
+    }
+    if is_ime_comp_window(hwnd) {
+        // 同线程窗口挂子类；重复以相同 (proc, id) 调用只会更新参数，不会重复挂接。
+        // 一旦挂接后，后续 IME 再调用 ShowWindow / SetWindowPos 也会被实时拦下。
+        let _ = SetWindowSubclass(
+            hwnd,
+            Some(ime_comp_window_subclass_proc),
+            IME_COMP_SUBCLASS_ID,
+            0,
+        );
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    BOOL(1)
+}
+
+// 枚举本进程所有顶层窗口，把已创建的合成窗口（MSCTFIME Composition /
+// MSCTFComposition）全部挂钩并隐藏。在 IME 状态通知、合成消息、按键消息返回
+// 消息循环之前同步调用，保证这些窗口在被绘制到屏幕之前就已被拦截或隐藏。
+unsafe fn suppress_ime_comp_windows(edit: HWND) {
+    if edit.is_invalid() {
+        return;
+    }
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(edit, Some(&mut pid as *mut u32));
+    if pid != 0 {
+        let _ = EnumWindows(Some(enum_ime_comp_window_cb), LPARAM(pid as isize));
+    }
+}
+
+// 自行把合成窗口位置设到当前光标处（CFS_POINT），让候选窗跟随光标。
+// 不能把 WM_IME_STARTCOMPOSITION / WM_IME_ENDCOMPOSITION 交给 EDIT 的默认过程：
+// 标准 EDIT 会因此进入原生 IME 合成模式，在快速连打时把内联预编辑串自行绘制成
+// 蓝色选区高亮（不走 EM_SETSEL，也不反映在 EM_GETSEL 中，因此其它拦截都看不到）。
+unsafe fn set_ime_composition_point(edit: HWND) {
+    let mut pt = POINT::default();
+    if GetCaretPos(&mut pt).is_err() {
+        // 光标尚未建立时退回编辑框客户区左上角，避免把候选窗放到屏幕外。
+        pt = POINT { x: 0, y: 0 };
+    }
+    let himc = ImmGetContext(edit);
+    if !himc.is_invalid() {
+        let cf = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: pt,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &cf);
+        let _ = ImmReleaseContext(edit, himc);
+    }
+}
+
 // ---- 文本编辑区子类化：Shift+滚轮调节透明度 ----
 unsafe extern "system" fn text_edit_subclass_proc(
     hwnd: HWND,
@@ -2680,6 +3228,109 @@ unsafe extern "system" fn text_edit_subclass_proc(
     _uid: usize,
     _data: usize,
 ) -> LRESULT {
+    match msg {
+        WM_IME_SETCONTEXT => {
+            suppress_ime_comp_windows(hwnd);
+            // 清除 ISC_SHOWUICOMPOSITIONWINDOW 后交给默认过程：告诉输入法应用采用
+            // 内联预编辑串，不要显示独立的浮动拼音窗口。其余 UI 标志（候选窗等）保留。
+            let lp_inline = LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+            let result = DefSubclassProc(hwnd, msg, wp, lp_inline);
+            suppress_ime_comp_windows(hwnd);
+            return result;
+        }
+        WM_IME_STARTCOMPOSITION => {
+            suppress_ime_comp_windows(hwnd);
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() {
+                ime_begin_inline(hwnd, p);
+            }
+            // 自行设置合成窗位置并吞掉消息，不交给 EDIT 默认过程，避免 EDIT 进入
+            // 原生 IME 合成模式后把内联拼音串画成蓝色选区高亮。候选窗仍跟随光标。
+            set_ime_composition_point(hwnd);
+            suppress_ime_comp_windows(hwnd);
+            return LRESULT(0);
+        }
+        WM_IME_COMPOSITION => {
+            suppress_ime_comp_windows(hwnd);
+            if handle_ime_composition(hwnd, lp) {
+                suppress_ime_comp_windows(hwnd);
+                return LRESULT(0);
+            }
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            suppress_ime_comp_windows(hwnd);
+            return result;
+        }
+        WM_IME_NOTIFY => {
+            // CHxReadingStringIME.dll（由 imm32.dll 动态加载）通过
+            // PostMessage(WM_IME_NOTIFY, IMN_PRIVATE(0x0E), 0) 请求显示拼音“读音串”
+            // 悬浮框；我们已在 EDIT 内联显示拼音，忽略该请求即可避免再弹出系统读音串
+            // 框。只忽略 lParam == 0 的这一特定通知，其它 IMN_PRIVATE 负载照常放行。
+            if wp.0 == 0x0E && lp.0 == 0 {
+                return LRESULT(0);
+            }
+            // 候选窗/输入法 UI 状态变化时，MSCTF 往往会同步创建或尝试显示它的
+            // 浮动合成窗口；默认处理之后立刻挂钩并隐藏所有该类窗口。
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            suppress_ime_comp_windows(hwnd);
+            return result;
+        }
+        WM_IME_ENDCOMPOSITION => {
+            handle_ime_end_composition(hwnd);
+            suppress_ime_comp_windows(hwnd);
+            // 同样不交给 EDIT 默认过程，与 STARTCOMPOSITION 保持对称，避免 EDIT 内部
+            // 合成状态残留导致后续绘制出选区高亮。
+            return LRESULT(0);
+        }
+        EM_SETSEL => {
+            // 输入法 / MSCTF / TextInputHost 会通过 EM_SETSEL 把文本设为选中态（例如
+            // EM_SETSEL(0, -1) 全选到文末）来查询或标记合成区间；EDIT 随即把选区画成
+            // 蓝色高亮，快速连打时就会闪现几帧蓝框。用户用鼠标/键盘正常拖选不走
+            // EM_SETSEL 消息，因此这里把除本程序内部操作（ime.editing）以外的所有
+            // 非空选区请求一律折叠为光标。不依赖 ime.active，避免合成间隙漏网。
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && !(*p).ime.editing && (wp.0 as isize) >= 0 {
+                // EM_SETSEL 的 lParam = -1 表示“选区延伸到文本末尾”。
+                let end_pos = if lp.0 == -1 {
+                    GetWindowTextLengthW(hwnd).max(0) as usize
+                } else if lp.0 >= 0 {
+                    lp.0 as usize
+                } else {
+                    wp.0
+                };
+                let start_pos = wp.0;
+                if start_pos != end_pos {
+                    let caret = end_pos;
+                    return DefSubclassProc(hwnd, msg, WPARAM(caret), LPARAM(caret as isize));
+                }
+            }
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        WM_PAINT | WM_PRINT | WM_PRINTCLIENT => {
+            // 分层窗口的子控件可能经 WM_PRINT / WM_PRINTCLIENT 而不是 WM_PAINT 绘制；
+            // 输入法钩子也可能在窗口过程返回后重设选区。三条绘制路径统一在绘制前
+            // 把非空选区折叠为光标，避免任何路径画出蓝色选区底框。仅当选区非空时
+            // 修改，折叠后即不再触发重绘，不会循环。
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && (*p).ime.active {
+                collapse_edit_selection(hwnd);
+            }
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        WM_KILLFOCUS => {
+            // 焦点离开正文（点击按钮、切窗口等）时结束内联跟踪，避免残留区间在下次
+            // 输入时覆盖别处文本；若焦点丢失前留下未提交预编辑串，则同步撤销基准。
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let p = state_of(parent);
+            if !p.is_null() && (*p).ime.active {
+                record_edit_change(hwnd);
+                reset_ime_inline(p);
+            }
+        }
+        _ => {}
+    }
     if msg == WM_KEYDOWN && wp.0 as u16 == VK_Z.0 {
         // 撤销/重做全部由应用层历史处理；必须吞掉按键，绝不能回退到
         // 标准 EDIT 的单级原生撤销（它会在最近两个状态之间来回切换）。
@@ -2721,6 +3372,16 @@ unsafe extern "system" fn text_edit_subclass_proc(
     // 去掉 WS_VSCROLL 后不能假设 EN_VSCROLL 一定还会送达。键盘翻页、
     // 方向键、点击定位和选区拖到边缘时的自动滚动都可能在默认处理中
     // 移动视图，这里在默认处理完成后再刷新一次滑块。
+    if msg == WM_KEYDOWN {
+        // VK_PROCESSKEY (0xE5) 表示按键已被输入法接管；在返回消息循环（进入 WM_PAINT）
+        // 之前再扫一次浮动拼写窗口，确保它不会在按键处理期间闪出白框。
+        let parent = GetParent(hwnd).unwrap_or_default();
+        let p = state_of(parent);
+        let composing = !p.is_null() && (*p).ime.active;
+        if wp.0 == 0xE5 || composing {
+            suppress_ime_comp_windows(hwnd);
+        }
+    }
     if msg == WM_KEYDOWN
         || msg == WM_LBUTTONDOWN
         || msg == WM_LBUTTONUP
@@ -3434,11 +4095,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 focus_via_keyboard: false,
                 cleared_snapshot: None,
                 edit_history: EditHistory::new(),
+                ime: ImeInlineState::new(),
                 count_scratch: Vec::new(),
                 clear_notice_active: false,
                 wheel_remainder: 0,
                 text_wheel_remainder: 0,
                 region_key: None,
+                dwm_round_active: false,
+                dwm_round_checked: false,
+                dwm_round_retries: 0,
                 restore_visibility_fix: false,
                 // 0 不是合法 alpha（范围约 76..=255），作为“尚未应用”的哨兵。
                 retired_icons: Vec::new(),
@@ -3592,6 +4257,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             );
             // 子类化文本框（Shift+滚轮、Ctrl+Z、Tab）；按钮接管键盘导航。
             let _ = SetWindowSubclass(text_edit, Some(text_edit_subclass_proc), 1, 0);
+            // 预热挂钩输入法可能已创建的浮动拼写窗口，后续 IME 使用中还会持续拦截。
+            suppress_ime_comp_windows(text_edit);
             let _ = SetWindowSubclass(opacity_slider, Some(slider_subclass_proc), 1, 0);
             for button in [
                 (*state_ptr).pin_btn,
@@ -3918,6 +4585,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
 
+        // 启动后一次性检测 DWM 圆角是否实际生效；不生效则回退到区域裁剪。
+        WM_TIMER if wp.0 == TIMER_DWM_ROUND_CHECK => {
+            verify_dwm_round(hwnd);
+            LRESULT(0)
+        }
+
         WM_LBUTTONUP | WM_NCLBUTTONUP
             if {
                 let p = state_of(hwnd);
@@ -4105,14 +4778,60 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
 
-            // 右下角缩放手柄 (两条对角小线)
+            // 右下角缩放手柄（两条对角小线）。GDI 1px 斜线有阶梯锯齿，这里用 4 倍
+            // 超采样：在 4x 小位图上按 4 倍坐标画线，再用 HALFTONE 缩回 1x 叠到
+            // 离屏缓冲，得到平滑的抗锯齿斜线。背景与底栏同色，缩小时与底栏无缝融合。
             let grip = state.scale(14);
-            let old_gpen = SelectObject(hdc, state.grip_pen);
-            let _ = MoveToEx(hdc, w - grip + state.scale(2), h - state.scale(3), None);
-            let _ = LineTo(hdc, w - state.scale(3), h - grip + state.scale(2));
-            let _ = MoveToEx(hdc, w - grip + state.scale(6), h - state.scale(3), None);
-            let _ = LineTo(hdc, w - state.scale(3), h - grip + state.scale(6));
-            SelectObject(hdc, old_gpen);
+            if grip >= 4 && w >= grip && h >= grip {
+                const GRIP_SS: i32 = 4;
+                let s2 = state.scale(2);
+                let s3 = state.scale(3);
+                let s6 = state.scale(6);
+                let ss_w = grip * GRIP_SS;
+                let ss_h = grip * GRIP_SS;
+                let ss_dc = CreateCompatibleDC(hdc);
+                let ss_bmp = CreateCompatibleBitmap(hdc, ss_w, ss_h);
+                if !ss_dc.is_invalid() && !ss_bmp.is_invalid() {
+                    let old_bmp = SelectObject(ss_dc, ss_bmp);
+                    let full = RECT {
+                        left: 0,
+                        top: 0,
+                        right: ss_w,
+                        bottom: ss_h,
+                    };
+                    FillRect(ss_dc, &full, state.bar_brush);
+                    let ss_pen = CreatePen(PS_SOLID, GRIP_SS, COLORREF(C_TEXT_MUTED));
+                    let old_pen = SelectObject(ss_dc, ss_pen);
+                    let hi = (grip - s3) * GRIP_SS;
+                    let _ = MoveToEx(ss_dc, s2 * GRIP_SS, hi, None);
+                    let _ = LineTo(ss_dc, hi, s2 * GRIP_SS);
+                    let _ = MoveToEx(ss_dc, s6 * GRIP_SS, hi, None);
+                    let _ = LineTo(ss_dc, hi, s6 * GRIP_SS);
+                    SelectObject(ss_dc, old_pen);
+                    let _ = DeleteObject(ss_pen);
+
+                    let old_mode = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    let _ = StretchBlt(
+                        hdc,
+                        w - grip,
+                        h - grip,
+                        grip,
+                        grip,
+                        ss_dc,
+                        0,
+                        0,
+                        ss_w,
+                        ss_h,
+                        SRCCOPY,
+                    );
+                    let _ = SetStretchBltMode(hdc, STRETCH_BLT_MODE(old_mode));
+
+                    SelectObject(ss_dc, old_bmp);
+                    let _ = DeleteObject(ss_bmp);
+                    let _ = DeleteDC(ss_dc);
+                }
+            }
 
             if buffered {
                 let _ = BitBlt(target, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
@@ -4283,7 +5002,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 ID_CLEAR_BTN if notif == BN_CLICKED as u16 => clear_text(hwnd),
                 ID_TEXT_EDIT if notif == EN_CHANGE as u16 => {
                     let p = state_of(hwnd);
-                    if !p.is_null() {
+                    // 内联拼音替换用退格逐字删除旧串时，中间过程的 EN_CHANGE 不触发
+                    // 滚动条/计数刷新，等最终插入新串时统一刷新一次。
+                    if !p.is_null() && !(*p).ime.silent_edits {
                         // 记录多级撤销/重做历史。清空、恢复清空以及撤销/重做
                         // 自身的程序化修改由 suppress 标记排除。
                         record_edit_change((*p).text_edit);
@@ -4741,6 +5462,8 @@ fn main() {
             }
         }
         let _ = UpdateWindow(hwnd);
+        // 首次合成完成后检测 DWM 圆角是否生效，决定是否回退到窗口区域裁剪。
+        let _ = SetTimer(hwnd, TIMER_DWM_ROUND_CHECK, 120, None);
     }
 
     // 加速键: Ctrl+Q 退出 / Ctrl+L 清空 / Ctrl+T 切换置顶
