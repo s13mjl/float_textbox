@@ -31,8 +31,6 @@ const TBM_SETPOS: u32 = 1029; // WM_USER + 5
 const TBM_SETRANGE: u32 = 1030; // WM_USER + 6
 const MK_SHIFT: u16 = 0x0004;
 const MK_LBUTTON: u16 = 0x0001;
-const SS_CENTERIMAGE: u32 = 0x0000_0200;
-const SS_SINGLELINE: u32 = 0x0000_0020;
 
 // ---- 主题色 (低饱和深灰) ----
 const C_BG: u32 = 0x001E1E1E;
@@ -72,7 +70,6 @@ const ID_PIN_BTN: u16 = 103;
 const ID_MIN_BTN: u16 = 104;
 const ID_CLOSE_BTN: u16 = 105;
 const ID_TEXT_EDIT: u16 = 106;
-const ID_COUNT_LABEL: u16 = 107;
 const ID_CLEAR_BTN: u16 = 108;
 
 // ---- 菜单/加速键命令 ID ----
@@ -90,7 +87,6 @@ const WM_SHOW_AND_FOCUS: u32 = WM_APP + 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 0x0001;
 
 // ---- 定时器与文本限制 ----
-const TIMER_UPDATE_COUNT: usize = 1;
 const TIMER_CLEAR_NOTICE: usize = 2;
 // 缩放拖动期间的兜底刷新定时器。
 const TIMER_RESIZE: usize = 3;
@@ -130,7 +126,6 @@ struct AppState {
     scroll_subclassed: bool,
     // 自绘滚动条的状态和画刷，随编辑框一起创建和释放。
     scroll_paint: Box<ScrollBarPaint>,
-    count_label: HWND,
     clear_btn: HWND,
     bg_brush: HBRUSH,
     bar_brush: HBRUSH,
@@ -172,9 +167,6 @@ struct AppState {
     // 导致选中文本后输入拼音字母不会立刻替换选区；接管内联预编辑串后由
     // 应用自己把 GCS_COMPSTR 实时写入 EDIT，并跟踪其在文中的位置。
     ime: ImeInlineState,
-    // 字符计数专用的复用缓冲。长文本每次变化都会重新读取全文；若每次
-    // 都新建 Vec，接近上限时会反复分配并复制约 2 MB。
-    count_scratch: Vec<u16>,
     // 底栏当前是否显示“Ctrl+Z 撤销”。延迟到达的计数定时器必须尊重
     // 这个状态，否则会在提示出现后把它静默覆盖。
     clear_notice_active: bool,
@@ -1520,35 +1512,6 @@ fn set_text_wide(hwnd: HWND, text: &[u16]) -> bool {
     unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(buf.as_ptr())).is_ok() }
 }
 
-// “字符”按 Unicode 码点计数：CRLF 只算一个换行，单独 CR 和单独 LF 各算
-// 一个换行；UTF-16 代理对算一个码点，孤立代理项算一个。组合附加符和 ZWJ
-// emoji 序列会拆成多个码点。直接扫描 UTF-16 可以省掉先构造 UTF-8 String
-// 的整段分配和转码；长文本仍是一次 O(n) 读取。
-fn count_chars(text: &[u16]) -> usize {
-    let mut count = 0;
-    let mut i = 0;
-    while i < text.len() {
-        let unit = text[i];
-        if unit == 0x000D {
-            // CRLF 是一个换行，孤立的 CR 也是一个换行；不能因为后一个
-            // 码元不是 LF 就跳过 CR，否则仅含 CR 的文本会被计为 0 个字符。
-            if i + 1 < text.len() && text[i + 1] == 0x000A {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            count += 1;
-            continue;
-        }
-        let is_pair = (0xD800..=0xDBFF).contains(&unit)
-            && i + 1 < text.len()
-            && (0xDC00..=0xDFFF).contains(&text[i + 1]);
-        i += if is_pair { 2 } else { 1 };
-        count += 1;
-    }
-    count
-}
-
 // ---- 字体创建 ----
 fn create_font_quality(height: i32, bold: bool, face: PCWSTR, quality: FONT_QUALITY) -> HFONT {
     unsafe {
@@ -2013,22 +1976,6 @@ fn layout_controls(state: &AppState) {
         );
         let _ = ShowWindow(state.clear_btn, SW_SHOWNOACTIVATE);
 
-        // 字符计数：剩余空间不足时隐藏
-        let count_min = state.scale(40);
-        if clear_x - left_pad > count_min + gap {
-            let count_w = (clear_x - gap - left_pad).min(state.scale(100));
-            batch.place(
-                state.count_label,
-                left_pad,
-                bcy - state.scale(8),
-                count_w,
-                state.scale(16),
-            );
-            let _ = ShowWindow(state.count_label, SW_SHOWNOACTIVATE);
-        } else {
-            let _ = ShowWindow(state.count_label, SW_HIDE);
-        }
-
         batch.finish(state.hwnd);
     }
 }
@@ -2196,7 +2143,7 @@ fn apply_edit_margins(state: &AppState) {
 
 // 只创建字体并更新状态，不向子控件发送消息。调用方必须先结束对 AppState 的
 // 可变借用，再执行 WM_SETFONT 和重绘，避免消息回调重入时产生别名。
-fn rebuild_fonts(state: &mut AppState) -> ([(HWND, HFONT); 2], [HFONT; 4]) {
+fn rebuild_fonts(state: &mut AppState) -> ([(HWND, HFONT); 1], [HFONT; 4]) {
     let dpi = state.dpi as i32;
     let text_font = create_font(-14 * dpi / 96, false, w!("Microsoft YaHei UI"));
     let title_font_local = create_font(-14 * dpi / 96, true, w!("Microsoft YaHei UI"));
@@ -2222,10 +2169,7 @@ fn rebuild_fonts(state: &mut AppState) -> ([(HWND, HFONT); 2], [HFONT; 4]) {
         state.symbol_font = symbol_font;
     }
 
-    let targets = [
-        (state.text_edit, state.text_font),
-        (state.count_label, state.small_font),
-    ];
+    let targets = [(state.text_edit, state.text_font)];
     (targets, old_fonts)
 }
 
@@ -2387,19 +2331,19 @@ fn set_close_accessible_name(button: HWND, tray_available: bool) {
     let _ = set_text(button, name);
 }
 
-// 清空提示和延迟计数共用底栏。提示定时器创建失败时必须立刻释放
-// clear_notice_active，否则字符计数会被永久压制在“Ctrl+Z 撤销”。
+// 清空后在底栏左侧显示“Ctrl+Z 撤销”提示（由主窗口 WM_PAINT 直接绘制到
+// 离屏缓冲），2.5 秒后自动消失。定时器创建失败时必须立刻释放
+// clear_notice_active，避免提示一直挂在界面上。
 unsafe fn show_clear_notice(hwnd: HWND) {
     let p = state_of(hwnd);
     if p.is_null() {
         return;
     }
-    let count_label = (*p).count_label;
     (*p).clear_notice_active = true;
-    set_text(count_label, "Ctrl+Z 撤销");
+    let _ = InvalidateRect(hwnd, None, false);
     if SetTimer(hwnd, TIMER_CLEAR_NOTICE, 2500, None) == 0 {
         (*p).clear_notice_active = false;
-        update_count(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
@@ -2415,8 +2359,6 @@ fn clear_text(hwnd: HWND) {
             // 正文已经为空时再次按 Ctrl+L：旧快照仍然有效，重新显示提示
             // 和计时，而不是让用户面对一个看起来没有任何反应的快捷键。
             if (*p).cleared_snapshot.is_some() {
-                // 上一轮输入预约的计数已经失去意义；提示结束后会重新计数。
-                let _ = KillTimer(hwnd, TIMER_UPDATE_COUNT);
                 show_clear_notice(hwnd);
             }
             if !text_edit.is_invalid() {
@@ -2459,42 +2401,10 @@ fn clear_text(hwnd: HWND) {
         // 确保 Ctrl+Z 只由应用快照恢复；重新输入后快照失效时也不会
         // 通过原生撤销把已经声明失效的旧内容拉回来。
         let _ = send(text_edit, EM_EMPTYUNDOBUFFER, WPARAM(0), LPARAM(0));
-        // SetWindowTextW 会同步触发 EN_CHANGE 并启动计数防抖；先取消它，
-        // 否则 120ms 后提示会被“字符: 0”覆盖。
-        let _ = KillTimer(hwnd, TIMER_UPDATE_COUNT);
         show_clear_notice(hwnd);
         if !text_edit.is_invalid() {
             let _ = SetFocus(text_edit);
         }
-    }
-}
-
-fn update_count(hwnd: HWND) {
-    unsafe {
-        let p = state_of(hwnd);
-        if p.is_null() {
-            return;
-        }
-        let text_edit = (*p).text_edit;
-        let count_label = (*p).count_label;
-        if text_edit.is_invalid() || count_label.is_invalid() {
-            return;
-        }
-        // 达到上限后计数已经没有增长空间；直接给出提示，避免每次防抖都
-        // 复制并扫描一百万个 UTF-16 单元。
-        if GetWindowTextLengthW(text_edit) >= TEXT_LIMIT as i32 {
-            set_text(count_label, "字符: 已达上限");
-            return;
-        }
-        // 只读取 UTF-16 并扫描，不构造 UTF-8 String，避免长文本每 120 ms
-        // 产生一次转码分配；计数口径与直接编辑 Unicode 文本一致。
-        // 复用缓冲，避免每次计数都重新分配约 2 MB；先 take 出状态，防止
-        // 读取/写回期间同步派发的窗口消息重入并形成别名借用。
-        let mut scratch = mem::take(&mut (*p).count_scratch);
-        let len = read_text_into(text_edit, &mut scratch);
-        let count = count_chars(&scratch[..len]);
-        (*p).count_scratch = scratch;
-        set_text(count_label, &format!("字符: {count}"));
     }
 }
 
@@ -2505,7 +2415,6 @@ fn undo_clear(hwnd: HWND) -> bool {
         if p.is_null() {
             return false;
         }
-        let count_label = (*p).count_label;
         if GetWindowTextLengthW(hwnd) > 0 {
             return false;
         }
@@ -2525,11 +2434,12 @@ fn undo_clear(hwnd: HWND) -> bool {
             return false;
         }
         (*p).edit_history.reset(snapshot.text.clone());
+        let had_notice = (*p).clear_notice_active;
         let _ = KillTimer(parent, TIMER_CLEAR_NOTICE);
         (*p).clear_notice_active = false;
-        // WM_SETTEXT 已经同步触发 EN_CHANGE 并预约了一次计数；这里立即
-        // 更新计数，同时取消这次重复的全文复制。
-        let _ = KillTimer(parent, TIMER_UPDATE_COUNT);
+        if had_notice {
+            let _ = InvalidateRect(parent, None, false);
+        }
         send(hwnd, EM_EMPTYUNDOBUFFER, WPARAM(0), LPARAM(0));
         let len = text.len();
         let selection_start = snapshot.selection_start.min(len);
@@ -2544,13 +2454,6 @@ fn undo_clear(hwnd: HWND) -> bool {
         );
         (*p).ime.editing = false;
         send(hwnd, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
-        // 已经有恢复文本的完整副本，直接据此更新计数，避免 update_count
-        // 再次向编辑框读取并复制一遍大段文本。
-        if len >= TEXT_LIMIT {
-            set_text(count_label, "字符: 已达上限");
-        } else {
-            set_text(count_label, &format!("字符: {}", count_chars(text)));
-        }
         // 无论撤销是从编辑框还是从标题栏按钮触发，都把焦点交回正文。
         let _ = SetFocus(hwnd);
         true
@@ -2679,11 +2582,13 @@ unsafe fn apply_edit_history(edit: HWND, redo: bool) -> bool {
         }
     }
 
-    // 撤销/重做改变了正文：结束清空提示，立刻刷新字符计数和滚动条。
-    let _ = KillTimer(parent, TIMER_UPDATE_COUNT);
+    // 撤销/重做改变了正文：结束清空提示并刷新滚动条。
+    let had_notice = (*p).clear_notice_active;
     let _ = KillTimer(parent, TIMER_CLEAR_NOTICE);
     (*p).clear_notice_active = false;
-    update_count(parent);
+    if had_notice {
+        let _ = InvalidateRect(parent, None, false);
+    }
     attach_scroll_bar(p);
     let _ = SetFocus(edit);
     true
@@ -4482,7 +4387,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 scroll_bar: HWND::default(),
                 scroll_subclassed: false,
                 scroll_paint: Box::new(ScrollBarPaint::new()),
-                count_label: HWND::default(),
                 clear_btn: HWND::default(),
                 bg_brush,
                 bar_brush,
@@ -4508,7 +4412,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 cleared_snapshot: None,
                 edit_history: EditHistory::new(),
                 ime: ImeInlineState::new(),
-                count_scratch: Vec::new(),
                 clear_notice_active: false,
                 wheel_remainder: 0,
                 text_wheel_remainder: 0,
@@ -4532,10 +4435,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
             // 创建子控件
             let base = (WS_CHILD | WS_VISIBLE).0;
-            // 计数是单行文本；显式单行可避免极端字体度量下自动换行
-            // 后被固定高度裁掉。
-            let static_style = WINDOW_STYLE(base | SS_CENTERIMAGE | SS_SINGLELINE);
-
             let slider_style =
                 WINDOW_STYLE(base | TBS_NOTICKS | TBS_TRANSPARENTBKGND | WS_TABSTOP.0);
             let opacity_slider = CreateWindowExW(
@@ -4644,29 +4543,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 (*state_ptr).scroll_bar = HWND::default();
             }
 
-            let count_label = CreateWindowExW(
-                // 计数会变短，不能用透明扩展样式，否则底栏会残留旧字形。
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                w!("字符: 0"),
-                static_style,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                hmenu_id(ID_COUNT_LABEL),
-                hinst,
-                None,
-            )
-            .unwrap_or_default();
-            (*state_ptr).count_label = count_label;
-            let _ = send(
-                count_label,
-                WM_SETFONT,
-                WPARAM(small_font.0 as usize),
-                LPARAM(1),
-            );
             // 子类化文本框（Shift+滚轮、Ctrl+Z、Tab）；按钮接管键盘导航。
             let _ = SetWindowSubclass(text_edit, Some(text_edit_subclass_proc), 1, 0);
             // 预热挂钩输入法可能已创建的浮动拼写窗口，后续 IME 使用中还会持续拦截。
@@ -5190,6 +5066,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
 
+            // 清空后的“Ctrl+Z 撤销”提示：画在底栏左侧（原字符计数位置）。
+            if state.clear_notice_active {
+                let margin = state.scale(8);
+                let clear_x =
+                    (w - margin - state.scale(14) - state.scale(4) - state.scale(40)).max(0);
+                let left = state.scale(12);
+                let right = (clear_x - state.scale(4)).max(left);
+                if right > left {
+                    let mut notice_rect = RECT {
+                        left,
+                        top: h - bottom_h,
+                        right,
+                        bottom: h,
+                    };
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, COLORREF(C_TEXT_MUTED));
+                    let old_font = if state.small_font.is_invalid() {
+                        HGDIOBJ::default()
+                    } else {
+                        SelectObject(hdc, state.small_font)
+                    };
+                    let mut buf: Vec<u16> = "Ctrl+Z 撤销".encode_utf16().collect();
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut buf,
+                        &mut notice_rect,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    if !old_font.is_invalid() {
+                        SelectObject(hdc, old_font);
+                    }
+                }
+            }
+
             // 右下角缩放手柄（两条对角小线）。GDI 1px 斜线有阶梯锯齿，这里用 4 倍
             // 超采样：在 4x 小位图上按 4 倍坐标画线，再用 HALFTONE 缩回 1x 叠到
             // 离屏缓冲，得到平滑的抗锯齿斜线。背景与底栏同色，缩小时与底栏无缝融合。
@@ -5355,21 +5265,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // WM_CTLCOLORBTN 决定 owner-draw 按钮擦除背景时使用的画刷。
             // 不处理时系统会返回默认的 COLOR_BTNFACE（浅色），最小化
             // 恢复等触发的按钮擦除会在按钮位置闪出白色方框。
-            let ctl = HWND(lp.0 as *mut _);
             let p = state_of(hwnd);
             if p.is_null() {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             let state = &*p;
             let hdc = HDC(wp.0 as *mut _);
-            if ctl == state.count_label {
-                SetTextColor(hdc, COLORREF(C_TEXT_MUTED));
-                // 计数文字会变短（例如 1000 -> 0），必须用不透明背景
-                // 覆盖旧字形；透明绘制会留下残影。
-                SetBkMode(hdc, OPAQUE);
-                SetBkColor(hdc, COLORREF(C_BAR));
-                return LRESULT(state.bar_brush.0 as isize);
-            }
             // 滑块背景：与标题栏一致
             SetBkMode(hdc, TRANSPARENT);
             LRESULT(state.bar_brush.0 as isize)
@@ -5430,6 +5331,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             // 一旦开始重新输入，"Ctrl+Z 撤销"就不再成立。
                             let _ = KillTimer(hwnd, TIMER_CLEAR_NOTICE);
                             (*p).clear_notice_active = false;
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
                         // 正文变化会影响滑块位置和长度，刷新滚动条状态。
                         attach_scroll_bar(p);
@@ -5439,9 +5341,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         // 已经被清零（WM_NCDESTROY 之后仍有消息到达的极端
                         // 情况），这里会直接解引用空指针而崩溃。
                         invalidate_scroll_bar((*p).text_edit);
-                    }
-                    if SetTimer(hwnd, TIMER_UPDATE_COUNT, 120, None) == 0 {
-                        update_count(hwnd);
                     }
                 }
                 ID_TEXT_EDIT if notif == EN_VSCROLL as u16 => {
@@ -5499,27 +5398,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
 
-        WM_TIMER if wp.0 == TIMER_UPDATE_COUNT => {
-            let _ = KillTimer(hwnd, TIMER_UPDATE_COUNT);
-            // 清空提示存在时不能被延迟计数覆盖；提示定时器结束后会
-            // 自己调用 update_count。
-            let p = state_of(hwnd);
-            let notice_visible = !p.is_null() && (*p).clear_notice_active;
-            if !notice_visible {
-                update_count(hwnd);
-            }
-            LRESULT(0)
-        }
-
         WM_TIMER if wp.0 == TIMER_CLEAR_NOTICE => {
             let _ = KillTimer(hwnd, TIMER_CLEAR_NOTICE);
             let p = state_of(hwnd);
             if !p.is_null() {
                 (*p).clear_notice_active = false;
+                let _ = InvalidateRect(hwnd, None, false);
             }
-            // 没有正文却有快照时 update_count 会显示“字符: 0”，与本函数
-            // 结束提示的语义相同；此时无需再读一次编辑框。
-            update_count(hwnd);
             LRESULT(0)
         }
 
