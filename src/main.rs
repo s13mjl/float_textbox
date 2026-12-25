@@ -3,9 +3,9 @@
 //! 桌面置顶悬浮文本框，使用纯 Win32 API 实现。
 //! - 无边框 + 置顶 + 系统托盘
 //! - 自定义标题栏：透明度滑块 / 置顶 / 最小化 / 关闭
-//! - 多行文本编辑区 + 字符计数
+//! - 多行文本编辑区
 //! - 右下角拖拽缩放、Shift+滚轮调节透明度
-//! - 快捷键 Ctrl+Q 退出 / Ctrl+L 清空 / Ctrl+Z 撤销 / Ctrl+Shift+Z 重做 / Ctrl+T 切换置顶
+//! - 快捷键 Ctrl+Q 退出 / Ctrl+L 清空 / Ctrl+Z 撤销 / Ctrl+Shift+Z 重做 / Ctrl+A 全选 / Ctrl+T 切换置顶
 
 #![windows_subsystem = "windows"]
 
@@ -463,6 +463,17 @@ fn plain_ctrl_shift_z_down() -> bool {
     unsafe {
         GetKeyState(VK_CONTROL.0 as i32) < 0
             && GetKeyState(VK_SHIFT.0 as i32) < 0
+            && GetKeyState(VK_MENU.0 as i32) >= 0
+            && GetKeyState(VK_LWIN.0 as i32) >= 0
+            && GetKeyState(VK_RWIN.0 as i32) >= 0
+    }
+}
+
+// 全选只接受“纯 Ctrl+A”。AltGr（Ctrl+Alt）、Shift 和 Win 组合不截获。
+fn plain_ctrl_a_down() -> bool {
+    unsafe {
+        GetKeyState(VK_CONTROL.0 as i32) < 0
+            && GetKeyState(VK_SHIFT.0 as i32) >= 0
             && GetKeyState(VK_MENU.0 as i32) >= 0
             && GetKeyState(VK_LWIN.0 as i32) >= 0
             && GetKeyState(VK_RWIN.0 as i32) >= 0
@@ -3470,9 +3481,26 @@ unsafe extern "system" fn text_edit_subclass_proc(
     if msg == WM_CHAR && wp.0 == VK_TAB.0 as usize {
         return LRESULT(0);
     }
+    if msg == WM_KEYDOWN && wp.0 as u16 == b'A' as u16 {
+        if plain_ctrl_a_down() {
+            // 标准 EDIT 不处理 Ctrl+A。直接调用下一级过程执行 EM_SETSEL(0, len)，
+            // 绕开上方对“外部非空 EM_SETSEL 一律折叠”的拦截（该拦截用于修输入法
+            // 蓝框，不应影响用户主动全选）。不走 send(SendMessage) 是为了避免
+            // 重新进入本子类过程时被折叠。
+            let len = GetWindowTextLengthW(hwnd).max(0);
+            let _ = DefSubclassProc(hwnd, EM_SETSEL, WPARAM(0), LPARAM(len as isize));
+            let _ = send(hwnd, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+    }
     if msg == WM_CHAR && wp.0 == 0x1A {
         // Ctrl+Z 经 TranslateMessage 生成的 SUB 控制字符。撤销已在
         // WM_KEYDOWN 中完成，这里吞掉它，防止 EDIT 默认过程再撤销一次。
+        return LRESULT(0);
+    }
+    if msg == WM_CHAR && wp.0 == 0x01 {
+        // Ctrl+A 经 TranslateMessage 生成的 SOH 控制字符。全选已在 WM_KEYDOWN
+        // 中完成，这里吞掉它，防止蜂鸣或插入控制字符。
         return LRESULT(0);
     }
     if msg == WM_MOUSEWHEEL {
